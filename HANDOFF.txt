@@ -68,3 +68,7 @@ PR #3 is merged (main = 0.4.0); no known failing test as of 2026-11-19.
 ✅ Console 401 fixed: signed-out visitors no longer call /api/me on / and /app (HttpOnly cookie -> localStorage hint "gauge_signed_in", set on sign-in click, cleared on logout / failed /api/me). Server auth untouched. 82/82 tests.
 ❌ Version NOT bumped (still 0.5.0): bumping needs a new extension zip (binary, cannot be pushed through the connector) and would disturb the Chrome Web Store 0.5.0 review.
 ❌ Not live: direct-upload Pages project -> Charles uploads site/ from main.
+
+## 2026-11-30 nightly push (gc-sender)
+✅ Daily internal report email sender name "Gauge" -> "GC Gauge" (gauge@gershon.ai unchanged). The worker sends only this one email, always to the fixed internal address (report@gershonconsulting.com unless REPORT_TO is set), so nothing for end users needed splitting. Test asserts the from header. 82/82 tests.
+❌ Merged, not live: direct-upload Pages project -> Charles uploads site/ from main. Version not bumped (APP_VERSION is tied to the extension manifest).
