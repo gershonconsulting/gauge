@@ -608,7 +608,8 @@ async function landing(request, env) {
 // counted in anonymous totals only (Chrome Web Store Limited Use, see /privacy).
 export const ADMIN_EMAILS_DEFAULT = ['olivier@attia.com', 'olivier@gershonconsulting.com', 'oattia@gmail.com']; // olivier@attia.com = Olivier's LinkedIn sign-in email
 export const REPORT_TO_DEFAULT = 'report@gershonconsulting.com';
-const REPORT_FROM = 'Gauge <gauge@gershon.ai>';
+// The only email Gauge sends is this internal report (fixed internal recipient), so it carries the GC prefix.
+const REPORT_FROM = 'GC Gauge <gauge@gershon.ai>';
 const SITE = 'https://gauge.gershon.ai';
 const MEMBER_SCAN_PAGES = 20; // 20 x 1000 keys
 
