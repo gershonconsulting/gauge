@@ -77,7 +77,7 @@ test('daily report: once per 20 h, fixed recipient, Resend called, admin force/p
     assert.equal(sent[0][0], 'https://api.resend.com/emails');
     assert.deepEqual(sent[0][1].to, ['report@gershonconsulting.com']);
     assert.equal(sent[0][1].from, 'GC Gauge <gauge@gershon.ai>');
-    assert.match(sent[0][1].subject, /^Gauge Report — /);
+    assert.match(sent[0][1].subject, /^Gauge by Gershon\.AI - Gershon Consulting - Daily report .+ - \d+ new sign-ins? · \d+ tested$/);
     assert.ok(sent[0][1].html.includes('a@example.com'));
     assert.equal((await (await call(env, '/api/admin/daily', { method: 'POST' })).json()).skipped, 'already_sent');
     assert.equal((await (await call(env, '/api/admin/daily?force=1', { method: 'POST', sub: 'x' })).json()).skipped, 'already_sent');
