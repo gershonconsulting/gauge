@@ -697,6 +697,15 @@ async function adminMember(request, env) {
   return json({ storage: true, ...summarize([m]).people[0], history: (await getJson(kv, `hist:${id}`)) || [] });
 }
 
+// Gershon.AI email subject standard (Olivier, 2026-12-01): TOOL by Gershon.AI - CLIENT - What - el1 · el2
+// Same as gaSubject() in gershonconsulting/radar supabase/functions/_shared/ga-subject.js (kept inline:
+// site/ is a direct-upload Pages project, so _worker.js must stay a single self-contained file).
+export function gaSubject(tool, client, what, elements = []) {
+  const clean = (s) => String(s ?? '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const els = (Array.isArray(elements) ? elements : [elements]).map(clean).filter(Boolean).join(' · ');
+  return [`${clean(tool)} by Gershon.AI`, clean(client) || 'Gershon Consulting', clean(what), els].filter(Boolean).join(' - ');
+}
+
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const etDay = (ms) => new Date(ms).toLocaleDateString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric' });
 
@@ -727,7 +736,9 @@ export function reportEmail(sum, sinceMs, nowMs, camps = []) {
 <h3 style="margin:16px 0 4px">All time</h3><table>${line('Signed in', T.signedIn)}${line('Graded', T.graded)}${line('Tests run', T.tests)}${line('Average score', T.average == null ? '—' : T.average + '%')}${line('Grades A/B/C/D/F', `${T.grades.A}/${T.grades.B}/${T.grades.C}/${T.grades.D}/${T.grades.F}`)}${line('Came through an invite', T.invited)}${line('Shared with Gershon', T.shared)}</table>
 ${campaignTable(camps)}
 <p style="margin-top:20px"><a href="${SITE}/admin" style="background:#FE1B04;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none">Open the Gauge admin</a></p></div>`;
-  return { subject: `Gauge Report — ${range}`, html };
+  // Internal report on Gershon's own Gauge operations -> CLIENT = Gershon Consulting.
+  const subject = gaSubject('Gauge', 'Gershon Consulting', `Daily report ${range}`, [`${R.signedIn} new sign-in${R.signedIn === 1 ? '' : 's'}`, `${R.tested} tested`]);
+  return { subject, html };
 }
 
 // POST /api/admin/daily — called once a day by the GitHub Actions schedule (no secret needed:
