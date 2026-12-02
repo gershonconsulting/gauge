@@ -57,7 +57,7 @@ Updated: 2026-11-15 (v0.3.0 package built with `node tools/build-extension.mjs`)
 - gauge.gershon.ai verified in Google Search Console and set as the official site
 
 ## Package and assets (ready)
-- Upload package: `dist/gauge-extension-0.6.0.zip` (built from `extension/`)
+- Upload package: `dist/gauge-extension-0.7.0.zip` (built from `extension/`)
 - Store icon: `store/assets/store-icon-128.png` (16/32/48/128 are inside the package)
 - Screenshots 1280×800: `store/assets/screenshot-1-report.png` (demo figures, not a real person), `store/assets/screenshot-2-consent.png`
 - Small promo tile 440×280: `store/assets/promo-small-440x280.png`

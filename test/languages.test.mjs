@@ -85,3 +85,33 @@ test('lists, saved totals, InMail, groups, Page visitors in FR / DE / ES / IT', 
   assert.deepEqual(parsePageVisitors('Visiteurs uniques\n1 234'), { visitors30d: 1234 });
   assert.deepEqual(parsePageVisitors('Eindeutige Besucher\n87'), { visitors30d: 87 });
 });
+
+test('0.7.0: Turkish and Korean', () => {
+  const tr = 'Social Selling Index\n100 üzerinden 63\nProfesyonel marka oluşturun\n17,4\nDoğru kişileri bulun\n11,7\nÖngörülerle etkileşim kurun\n8,5\nİlişkiler kurun\n25\nSektör SSI sıralaması\nİlk %2\nAğınızdaki SSI sıralaması\nİlk %6';
+  assert.deepEqual(parseSsi(tr), { total: 63, brand: 17.4, find: 11.7, engage: 8.5, relationships: 25, industryTop: 2, networkTop: 6 });
+  const ko = '소셜 셀링 지수\n63/100\n전문 브랜드 구축\n17.4\n적합한 사람 찾기\n11.7\n인사이트를 통한 소통\n8.5\n관계 구축\n25\n업계 SSI 순위\n상위 2%\n네트워크 SSI 순위\n상위 6%';
+  assert.deepEqual(parseSsi(ko), { total: 63, brand: 17.4, find: 11.7, engage: 8.5, relationships: 25, industryTop: 2, networkTop: 6 });
+  const trInv = 'Gönderilen\nKişiler (484)\nBugün gönderildi\n3 gün önce gönderildi\n1 hafta önce gönderildi\n2 hafta önce gönderildi\n1 ay önce gönderildi';
+  assert.deepEqual(parseInvitations(trInv), { pending: 484, read: 5, under1w: 2, w1: 1, w2plus: 2 });
+  const koInv = '보낸 초대\n사람 484\n오늘 보냄\n3일 전 보냄\n1주 전 보냄\n2주 전 보냄\n1개월 전 보냄';
+  assert.deepEqual(parseInvitations(koInv), { pending: 484, read: 5, under1w: 2, w1: 1, w2plus: 2 });
+  assert.equal(daysAgo('3 gün önce', NOW), 3);
+  assert.equal(daysAgo('2주 전', NOW), 14);
+  assert.equal(daysAgo('2026. 11. 13.', NOW), 1);
+  assert.equal(daysAgo('2026-11-13', NOW), 1);
+  assert.deepEqual(parseDashboard('1.234\nGönderi gösterimleri\n2.345\nTakipçiler\n56\nProfil görüntüleyenler'), { impressions: 1234, followers: 2345, profileViewers: 56, searchAppearances: null });
+  assert.deepEqual(parseDashboard('1,234\n게시물 노출수\n2,345\n팔로워\n56\n프로필 조회자\n78\n검색 노출'), { impressions: 1234, followers: 2345, profileViewers: 56, searchAppearances: 78 });
+  assert.deepEqual(parseContent('90 gün\nGösterimler\n14.616\n38\nSosyal etkileşimler'), { impressions: 14616, engagements: 38 });
+  assert.deepEqual(parseContent('90일\n노출수\n14,616\n38\n소셜 참여'), { impressions: 14616, engagements: 38 });
+  assert.equal(parseSalesNav('InMail mesajları\n5 kullanılabilir').inmailLeft, 5);
+  assert.equal(parseSalesNav('InMail 메시지\n5개 사용 가능').inmailLeft, 5);
+  assert.deepEqual(parseGroups('Gruplarınız\nA\n481.559 üye\nB\n1 üye'), { joined: 2, loading: false });
+  assert.deepEqual(parseGroups('내 그룹\nA\n회원 481,559명\nB\n12명'), { joined: 2, loading: false });
+  assert.equal(savedTotal('Kaydedilen tüm potansiyel müşteriler (7441)'), 7441);
+  assert.equal(savedTotal('저장된 모든 리드 (7441)'), 7441);
+  assert.deepEqual(parseLists('저장된 모든 리드 (12)\nA\n120\n\t2026. 11. 13.\t', NOW), { lists: 1, updated30d: 1, items: 120, savedTotal: 12 });
+  assert.equal(SHOW_MORE.test('Daha fazla sonuç göster'), true);
+  assert.equal(SHOW_MORE.test('결과 더보기'), true);
+  assert.deepEqual(parsePageVisitors('Tekil ziyaretçiler\n87'), { visitors30d: 87 });
+  assert.deepEqual(parsePageVisitors('순 방문자\n87'), { visitors30d: 87 });
+});
