@@ -5,7 +5,7 @@
 // Gauge report. If that window cannot be created it falls back to one background tab.
 // No timers, no scheduled or automatic runs: every reading is started by a click of the user. Nothing is typed or sent on LinkedIn; the only click
 // is on "Show more results" of the user's own groups list, which loads the rest of that list.
-import { parseSsi, parseInvitations, parseDashboard, parseContent, parseLists, parseSalesNav, parseGroups } from './parsers.js';
+import { parseSsi, parseInvitations, parseDashboard, parseContent, parseLists, parseSalesNav, parseGroups, SHOW_MORE } from './parsers.js';
 import { parsePageVisitors, adminPageId, savedTotal } from './page-parsers.js';
 
 const REPORT_URL = 'https://gauge.gershon.ai/report';
@@ -107,15 +107,15 @@ export async function openReader() {
 async function scrollAndRead(tabId, more = false) {
   const [res] = await chrome.scripting.executeScript({
     target: { tabId },
-    args: [!!more],
-    func: (clickMore) => {
+    args: [!!more, SHOW_MORE.source],
+    func: (clickMore, showMore) => {
       window.scrollTo(0, document.body.scrollHeight);
       const main = document.querySelector('main');
       for (const el of [document.scrollingElement, main]) if (el) el.scrollTop = el.scrollHeight;
       let clicked = false;
       if (clickMore) {
         // Groups list only: LinkedIn loads 10 groups at a time behind "Show more results".
-        const b = [...document.querySelectorAll('button')].find((x) => /^\s*show more results\s*$/i.test(x.innerText || ''));
+        const b = [...document.querySelectorAll('button')].find((x) => new RegExp(showMore, 'i').test(x.innerText || '')); // EN/FR/DE/ES/IT (0.6.0)
         if (b && !b.disabled) { b.click(); clicked = true; }
       }
       return { text: (main || document.body)?.innerText || '', url: location.href, clicked };

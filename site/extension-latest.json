@@ -1,8 +1,8 @@
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "minVersion": "0.2.0",
-  "publishedAt": "2026-11-23",
-  "download": "/downloads/gauge-extension-0.5.0.zip",
+  "publishedAt": "2026-12-02",
+  "download": "/downloads/gauge-extension-0.6.0.zip",
   "storeUrl": "https://chromewebstore.google.com/detail/epadkmhdddplghochdbobleclchhdbef",
   "storeVersion": "0.3.0"
 }
