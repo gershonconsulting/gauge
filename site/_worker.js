@@ -783,6 +783,45 @@ async function adminPage(request, env) {
   return out;
 }
 
+// --- Weekly platform status report (task project edge function client-platform-matrix), 2026-12-07 ---
+// POST /api/matrix-stats {"secret","people":[{key,company,emails}]} -> {"ok":true,"platform":"gauge","results":[…]}
+// Auth: SHA-256 hex of secret = MATRIX_SECRET_SHA256 (same hash as Social / Talking Points; only the hash is here).
+// Privacy (privacy policy + Chrome Web Store Limited Use): only members who ticked "Share my result with
+// Gershon Consulting" are reported. Everyone else, with or without an account, reads the same
+// "no shared result", so the report never reveals who uses Gauge without consent.
+const MATRIX_SECRET_SHA256 = '7031a38bde30c34db677585e85f696f51d78cc417e40d38572d20ebeb1c77569';
+const MATRIX_FRESH_DAYS = 30;
+async function sha256Hex(s) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+// Pure: one result per person. Green = graded in the last 30 days, orange = older test ("no scan" = orange
+// in the report), red = no shared result or no test yet.
+export function gaugeMatrix(people, members, nowMs = Date.now()) {
+  const byEmail = new Map();
+  for (const m of members) if (m && m.shareWithGershon === true && m.email) byEmail.set(String(m.email).trim().toLowerCase(), m);
+  return (Array.isArray(people) ? people : []).map((p) => {
+    const key = String(p?.key ?? '');
+    const found = (Array.isArray(p?.emails) ? p.emails : []).map((e) => byEmail.get(String(e).trim().toLowerCase())).filter(Boolean);
+    if (!found.length) return { key, ok: false, level: 'red', note: 'no shared result' };
+    const m = found.sort((a, b) => Date.parse(b.lastAt || 0) - Date.parse(a.lastAt || 0))[0];
+    if (!(m.tests > 0) || m.lastOverall == null) return { key, ok: false, level: 'red', note: '0 tests' };
+    const days = m.lastAt ? Math.floor((nowMs - Date.parse(m.lastAt)) / 86400e3) : Infinity;
+    const g = `Grade ${gradeFor(m.lastOverall)} · ${m.lastOverall}%`;
+    if (days <= MATRIX_FRESH_DAYS) return { key, ok: true, level: 'green', note: g, tests: m.tests, last_at: m.lastAt };
+    return { key, ok: true, warn: true, level: 'orange', note: `${g} · no scan for ${Number.isFinite(days) ? days + 'd' : 'a long time'}`, tests: m.tests, last_at: m.lastAt };
+  });
+}
+async function matrixStats(request, env) {
+  if (request.method !== 'POST') return json({ ok: false }, 405);
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false }, 401); }
+  const secret = typeof body?.secret === 'string' ? body.secret : '';
+  if (!secret || (await sha256Hex(secret)) !== MATRIX_SECRET_SHA256) return json({ ok: false }, 401);
+  if (!env.GAUGE_KV) return json({ ok: false, error: 'storage_off' }, 503);
+  return json({ ok: true, platform: 'gauge', results: gaugeMatrix(body.people, await allMembers(env.GAUGE_KV)) });
+}
+
 // Keep equal to extension/manifest.json "version" (a test enforces it).
 export const APP_VERSION = '0.7.0';
 
@@ -815,6 +854,7 @@ export default {
     if (p === '/api/admin/summary') return adminSummary(request, env);
     if (p === '/api/admin/member') return adminMember(request, env);
     if (p === '/api/admin/daily') return adminDaily(request, env);
+    if (p === '/api/matrix-stats') return matrixStats(request, env);
     if (p.startsWith('/api/')) return json({ error: 'not_found' }, 404);
     if (p === '/admin' || p === '/admin/' || p === '/admin.html') return adminPage(request, env);
     if (p === '/' && request.method === 'GET') return landing(request, env);
