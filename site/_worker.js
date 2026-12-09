@@ -741,6 +741,12 @@ ${campaignTable(camps)}
   return { subject, html };
 }
 
+// True when the instant falls on Saturday or Sunday in America/New_York.
+export function isWeekendNY(t) {
+  const wd = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short' }).format(new Date(t));
+  return wd === 'Sat' || wd === 'Sun';
+}
+
 // POST /api/admin/daily — called once a day by the GitHub Actions schedule (no secret needed:
 // it only ever mails the fixed internal address, at most once every 20 hours). A signed-in admin
 // can add ?preview=1 (no send) or ?force=1 (send now).
@@ -751,6 +757,10 @@ async function adminDaily(request, env) {
   const q = new URL(request.url).searchParams;
   const admin = isAdmin(await session(request, env), env);
   const now = Date.now();
+  // Olivier 2026-12-07: no reports on week-ends. Skip Sat/Sun (New York) unless an admin forces or previews.
+  if (isWeekendNY(now) && !(admin && (q.get('force') === '1' || q.get('preview') === '1'))) {
+    return json({ sent: false, skipped: 'weekend' });
+  }
   const last = Date.parse((await kv.get('daily:last')) || '') || 0;
   if (!(admin && q.get('force') === '1') && !(admin && q.get('preview') === '1') && last && now - last < 20 * 3600000) {
     return json({ sent: false, skipped: 'already_sent', last: new Date(last).toISOString() });
