@@ -19,6 +19,10 @@ async function load() {
   const T = s.totals, R = s.recent;
   $('status').textContent = `Updated ${day(new Date())}. Last daily report: ${s.lastReport ? day(s.lastReport) : 'not sent yet'}.`;
   $('email-state').textContent = s.emailReady ? 'Daily email: on (6 PM ET → report@gershonconsulting.com)' : 'Daily email: not switched on yet';
+  if (!$('monthly-admin-link')) {
+    const monthly = el('a', 'btn small', 'Last month’s admin PDF'); monthly.id = 'monthly-admin-link'; monthly.href = '/monthly-admin-report';
+    $('status').after(monthly);
+  }
   $('kpis').replaceChildren(
     kpi(T.signedIn, 'signed in with LinkedIn'), kpi(T.graded, 'have a grade'), kpi(T.tests, 'tests run'),
     kpi(pct(T.average), 'average score'), kpi(R.signedIn, 'new sign-ins, 24 h'), kpi(R.tested, 'tested in the last 24 h'),

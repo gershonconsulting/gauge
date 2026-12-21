@@ -3,8 +3,8 @@
 // (member photos are shown only for members who opted in, from the address LinkedIn gave at sign-in).
 import { fromLevers } from '/score.js';
 import { leverList, moveCard } from '/levers-ui.js';
-import { trendChart, barChart, leverDelta } from '/charts.js';
-import { levelFor, weeklyStreak, weeklyInvites, isPersonalBest, personalBest, inviteBadges, extensionState, compareVersions } from '/game.js';
+import { dashboardOverview } from '/dashboard.js';
+import { personalBest, inviteBadges, extensionState, compareVersions } from '/game.js';
 
 const PAGES = ['dashboard', 'history', 'compare', 'invite', 'share', 'extension', 'settings'];
 const PUBLIC_PAGES = new Set(['extension']); // usable while signed out
@@ -167,30 +167,6 @@ function howToRun() {
 }
 
 // ---------------------------------------------------------------- dashboard
-function dial(overall, grade) {
-  const NS = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 220 138');
-  svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', `${overall} percent of Sales Navigator capacity used, grade ${grade}`);
-  const path = (stroke, dash) => {
-    const p = document.createElementNS(NS, 'path');
-    p.setAttribute('d', 'M20 115a90 90 0 0 1 180 0');
-    for (const [k, v] of Object.entries({ fill: 'none', stroke, 'stroke-width': 16, 'stroke-linecap': 'round' })) p.setAttribute(k, v);
-    if (dash) p.setAttribute('stroke-dasharray', dash);
-    return p;
-  };
-  const text = (y, cls, t) => {
-    const x = document.createElementNS(NS, 'text');
-    x.setAttribute('x', 110); x.setAttribute('y', y); x.setAttribute('text-anchor', 'middle'); x.setAttribute('class', cls);
-    x.textContent = t;
-    return x;
-  };
-  svg.append(path('#eef0f2'), path('#FE1B04', `${(overall / 100) * 282.7} 400`), text(102, 'pct', overall + '%'), text(128, 'outof', 'grade ' + grade));
-  const d = el('div', 'dial');
-  d.append(svg);
-  return d;
-}
 function stat(big, label, cls) {
   const s = el('div', 'stat');
   const b = el('b', cls || null);
@@ -198,7 +174,6 @@ function stat(big, label, cls) {
   s.append(b, el('span', null, label));
   return s;
 }
-
 async function extBanner() {
   const b = $('banner');
   const info = await extInfo();
@@ -241,130 +216,13 @@ async function extBanner() {
 }
 
 async function renderDashboard(box) {
-  const [h, c] = await Promise.all([load('history', '/api/history'), load('compare', '/api/compare')]);
+  const [h, evaluation] = await Promise.all([load('history', '/api/history'), api('/api/evaluation')]);
   if (!h.ok) return box.replaceChildren(errorCard());
   if (h.body.storage === false) return box.replaceChildren(noStorageCard('your dashboard'));
   const items = h.body.items || [];
-  if (!items.length) return box.replaceChildren(firstTestCard());
-  const latest = items[0];
-  const r = fromLevers(latest.levers);
-  const out = [];
-
-  // gamification strip
-  const lvl = levelFor(latest.overall);
-  const strip = el('div', 'strip');
-  strip.append(stat(append(el('span', 'badge', lvl.name)), lvl.next ? `Level · ${lvl.toNext} pts to ${lvl.next}` : 'Level · top level'));
-  const prev = items[1];
-  if (prev) {
-    const d = latest.overall - prev.overall;
-    strip.append(stat((d > 0 ? '+' : '') + d, `since ${short(prev.at)}`, d > 0 ? 'up' : d < 0 ? 'down' : null));
-  } else strip.append(stat('First test', 'your next test shows the change'));
-  const streak = weeklyStreak(items.map((x) => x.at));
-  strip.append(stat(streak + (streak === 1 ? ' week' : ' weeks'), 'weekly streak · one test a week keeps it'));
-  const g = c.ok && c.body.global;
-  if (g && g.percentile != null) strip.append(stat(`Ahead of ${g.percentile}%`, 'of Gauge users'));
-  else strip.append(stat('Locked', `comparison with all users unlocks at ${g?.minUsers || 20} users`));
-  out.push(strip);
-
-  // hero
-  const hero = el('section', 'card rhero');
-  const right = el('div');
-  const best = isPersonalBest(latest, items.slice(1));
-  append(right,
-    el('h1', null, `You are using ${latest.overall}% of your Sales Navigator capacity`),
-    el('p', 'muted', `Test of ${fmtDate(latest.at)}${best && items.length > 1 ? ' · personal best' : ''}`));
-  const split = el('div', 'split');
-  const tile = (v, label) => {
-    const d = el('div');
-    const b = el('b', 'num', v == null ? '—' : v + '%');
-    if (v != null) b.className = 'num t-' + (v >= 70 ? 'good' : 'bad');
-    d.append(b, el('span', null, label));
-    return d;
-  };
-  split.append(tile(latest.fill, 'Filling it: InMails, invitations, saved leads and accounts'), tile(latest.work, 'Working it: searches, engaging with prospects, lists'));
-  right.append(split);
-  hero.append(dial(latest.overall, latest.grade), right);
-  out.push(hero);
-
-  out.push(lastSyncCard(latest.at));
-  out.push(trendCard(items));
-  if (r.levers.some((l) => l.value != null)) {
-    out.push(card(el('h2', null, 'Capacity, lever by lever'), el('p', 'muted', 'Each bar is what you use against what Sales Navigator gives you. Click a line to open that page on LinkedIn.'), leverList(r.levers)));
-  }
-  const inv = invitesCard(items);
-  if (inv) out.push(inv);
-  const moved = leverChangeCard(latest, prev);
-  if (moved) out.push(moved);
-  if (r.moves.length) {
-    const moves = el('div', 'moves');
-    for (const mv of r.moves) moves.append(moveCard(mv));
-    out.push(card(el('h2', null, 'Three moves that add the most'), moves));
-  }
-  box.replaceChildren(...out);
-}
-// "Invitations sent per week": one row per week with a sync (see weeklyInvites in game.js).
-const INVITES_PACE = 100;
-function invitesCard(items) {
-  const { rows, avg } = weeklyInvites(items);
-  if (!rows.length) return null;
-  const last = rows[0];
-  const best = Math.max(...rows.map((r) => r.count));
-  const kpis = el('div', 'kpis');
-  kpis.append(
-    stat(String(last.count), `last 7 days (to ${short(last.end)})`, last.count >= INVITES_PACE * 0.7 ? 'up' : 'down'),
-    stat(String(avg), `average a week · ${rows.length} week${rows.length === 1 ? '' : 's'}`),
-    stat(String(best), 'best week'),
-    stat(last.pending != null ? last.pending.toLocaleString('en-US') : '—', 'pending in total'));
-  const link = el('a', null, 'Open your Sent invitations on LinkedIn');
-  link.href = 'https://www.linkedin.com/mynetwork/invitation-manager/sent/';
-  link.target = '_blank';
-  link.rel = 'noopener';
-  return card(
-    el('h2', null, 'Invitations sent per week'),
-    el('p', 'muted', `Against a pace of ${INVITES_PACE} a week. Each bar is the 7 days before a sync — hover a bar for details.`),
-    kpis,
-    barChart(rows, INVITES_PACE),
-    el('p', 'muted small', 'Counts are invitations still pending. Invitations people already accepted leave LinkedIn\'s Sent list, so the real number sent is a little higher. Paler bars were read at the following sync. Sync once a week (every Monday, for example) to build the full history.'),
-    append(el('p', 'small'), link));
-}
-
-const SERIES = {
-  all: [{ key: 'overall', name: 'Overall', color: '#FE1B04', width: 3, area: true }, { key: 'fill', name: 'Filling it', color: '#2563eb', dash: '6 4' }, { key: 'work', name: 'Working it', color: '#1a9e55', dash: '2 4' }],
-  overall: [{ key: 'overall', name: 'Overall', color: '#FE1B04', width: 3, area: true }],
-  fill: [{ key: 'fill', name: 'Filling it', color: '#2563eb', width: 3, area: true }],
-  work: [{ key: 'work', name: 'Working it', color: '#1a9e55', width: 3, area: true }],
-};
-function trendCard(items) {
-  const pts = [...items].reverse();
-  const c = card(el('h2', null, 'Your progress'));
-  const tabs = el('div', 'tabs');
-  const holder = el('div');
-  const legend = el('div', 'legend');
-  const pick = (k) => {
-    for (const b of tabs.children) b.classList.toggle('on', b.dataset.k === k);
-    holder.replaceChildren(trendChart(pts, SERIES[k]));
-    legend.replaceChildren(...SERIES[k].map((s) => { const i = el('span', null, s.name); i.style.setProperty('--c', s.color); return i; }));
-  };
-  for (const [k, label] of [['all', 'All'], ['overall', 'Overall'], ['fill', 'Filling it'], ['work', 'Working it']]) {
-    const b = el('button', 'tab', label);
-    b.type = 'button';
-    b.dataset.k = k;
-    b.addEventListener('click', () => pick(k));
-    tabs.append(b);
-  }
-  c.append(append(el('div', 'cardhead'), tabs, legend), holder);
-  if (pts.length < 2) c.append(el('p', 'muted small', 'One test so far: your next sync draws the line.'));
-  pick('all');
-  return c;
-}
-function leverChangeCard(latest, prev) {
-  if (!prev?.levers) return null;
-  const now = fromLevers(latest.levers).levers;
-  const before = Object.fromEntries(fromLevers(prev.levers).levers.map((l) => [l.id, l.value]));
-  const rows = now.filter((l) => l.value != null && before[l.id] != null).map((l) => ({ name: l.name, value: l.value, prev: before[l.id] }));
-  if (!rows.length) return null;
-  rows.sort((a, b) => Math.abs(b.value - b.prev) - Math.abs(a.value - a.prev));
-  return card(el('h2', null, 'What moved since ' + short(prev.at)), el('p', 'muted', 'Solid bar = now, outline = previous test. Biggest changes first.'), leverDelta(rows));
+  box.replaceChildren(dashboardOverview(items, evaluation, api));
+  if (items.length) box.append(lastSyncCard(items[0].at));
+  else box.prepend(firstTestCard());
 }
 function firstTestCard() {
   const c = card(el('span', 'step', 'Step 2 of 2'), el('h2', null, 'Run your first sync'),
@@ -667,6 +525,24 @@ async function renderSettings(box) {
   if (!s.ok) return box.replaceChildren(errorCard());
   const noKv = s.body.storage === false;
   const out = [];
+
+  const monthly = card(el('h2', null, 'Monthly one-page report'));
+  const monthlyLabel = el('label', 'toggle');
+  const monthlyToggle = el('input'); monthlyToggle.type = 'checkbox'; monthlyToggle.checked = s.body.monthlyReports === true; monthlyToggle.disabled = noKv;
+  const monthlyText = el('span');
+  monthlyText.append(el('b', null, 'Email me my monthly usage report'), el('br'), el('span', 'muted small', 'On the 1st of each month, receive a one-page PDF about the previous calendar month at your LinkedIn sign-in email, with a private report link. Turn off at any time.'));
+  monthlyLabel.append(monthlyToggle, monthlyText);
+  const monthlyStatus = el('p', 'status'); monthlyStatus.setAttribute('role', 'status');
+  monthlyToggle.addEventListener('change', async () => {
+    monthlyToggle.disabled = true; monthlyStatus.textContent = 'Saving…';
+    const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ monthlyReports: monthlyToggle.checked }) }).catch(() => ({ ok: false }));
+    if (result.ok) { monthlyStatus.textContent = monthlyToggle.checked ? 'Monthly report enabled.' : 'Monthly report disabled.'; drop('settings'); }
+    else { monthlyToggle.checked = !monthlyToggle.checked; monthlyStatus.textContent = 'Could not save. Try again.'; }
+    monthlyToggle.disabled = false;
+  });
+  const monthlyLink = el('a', 'btn line small', 'Preview last month’s report'); monthlyLink.href = '/monthly-report';
+  monthly.append(monthlyLabel, monthlyStatus, append(el('div', 'actions'), monthlyLink)); out.push(monthly);
+  if (!s.body.monthlyEmailReady) monthly.append(el('p', 'muted small', 'Monthly emails are not available yet. Your preference can be saved; you can view and print your report now.'));
 
   const lb = card(el('h2', null, 'Leaderboards'));
   const lab = el('label', 'toggle');

@@ -1,0 +1,18 @@
+name: Gauge monthly PDF reports
+on:
+  schedule:
+    - cron: '5 13 1 * *' # First of each month, 09:05 America/La_Paz.
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gauge-monthly-reports
+  cancel-in-progress: false
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deliver previous month's personal and admin PDFs
+        run: node tools/send-monthly-reports.mjs

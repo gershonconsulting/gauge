@@ -11,7 +11,7 @@ const DEFAULTS = {
 const SESSION_COOKIE = 'gauge_session';
 const STATE_COOKIE = 'gauge_oauth_state';
 const NEXT_COOKIE = 'gauge_next';
-const NEXT_OK = new Set(['/', '/report', '/app', '/admin']);
+const NEXT_OK = new Set(['/', '/report', '/app', '/admin', '/monthly-report', '/monthly-admin-report']);
 const SESSION_TTL = 60 * 60 * 24 * 30; // 30 days
 const STATE_TTL = 600; // 10 minutes
 
@@ -393,10 +393,17 @@ export async function saveGrade(request, env) {
   const entry = { at, overall, fill: record.fill, work: record.work, grade: record.grade, levers };
   const inv = cleanInvites(body.invites);
   if (inv) entry.inv = inv;
+  if (Number.isInteger(body.inmailAvailable) && body.inmailAvailable >= 0 && body.inmailAvailable <= 100000) entry.inmailAvailable = body.inmailAvailable;
   const personalBest = hist.every((h) => overall > h.overall);
   hist.push(entry);
   hist.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   await putJson(kv, `hist:${s.sub}`, hist.slice(-HISTORY_CAP));
+  const monthKey = `monthhist:${s.sub}:${at.slice(0, 7)}`;
+  const archive = (await getJson(kv, monthKey)) || { count: 0, first: entry, items: [] };
+  archive.count++; if (entry.at < archive.first.at) archive.first = entry;
+  archive.items.push(entry); archive.items.sort((a, b) => a.at.localeCompare(b.at));
+  archive.items = archive.items.slice(-HISTORY_CAP);
+  await putJson(kv, monthKey, archive);
   await putJson(kv, `latest:${s.sub}`, record);
 
   let figuresSaved = false;
@@ -437,6 +444,72 @@ export async function saveGrade(request, env) {
   return json({ saved: true, personalBest, tests: m.tests, figuresSaved });
 }
 
+// Private, manually entered planning goals and company Page invitation ledger.
+const evaluationDate = (d = new Date()) => d.toISOString().slice(0, 10);
+const count = (n) => Number.isInteger(n) && n >= 0 && n <= 100000;
+function validDate(s, today) {
+  return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) &&
+    Number.isFinite(Date.parse(s)) && evaluationDate(new Date(s)) === s && s <= today;
+}
+export function cleanEvaluation(raw, now = new Date()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Number.isInteger(raw.weeklyTarget) || raw.weeklyTarget < 1 || raw.weeklyTarget > 1000) return null;
+  const p = raw.page;
+  if (!p || typeof p !== 'object' || typeof p.name !== 'string' || p.name.length > 80 ||
+      !Array.isArray(p.entries) || p.entries.length > 366) return null;
+  const today = evaluationDate(now);
+  for (const k of ['allowance', 'balance']) if (p[k] !== null && !count(p[k])) return null;
+  if (p.balanceAt !== null && !validDate(p.balanceAt, today)) return null;
+  if ((p.balance !== null || p.allowance !== null) && !p.balanceAt) return null;
+  const seen = new Set();
+  const entries = [];
+  for (const e of p.entries) {
+    if (!e || !validDate(e.date, today) || !count(e.sent) || seen.has(e.date)) return null;
+    seen.add(e.date);
+    entries.push({ date: e.date, sent: e.sent });
+  }
+  let credits;
+  if (raw.credits !== undefined) {
+    if (!raw.credits || typeof raw.credits !== 'object' || Array.isArray(raw.credits) || !validDate(raw.credits.asOf, today)) return null;
+    credits = { asOf: raw.credits.asOf };
+    for (const k of ['inmailAvailable', 'inmailSpent', 'connections', 'inviteAllowance', 'invitesSent', 'invitesAvailable']) {
+      const value = raw.credits[k] ?? null;
+      if (value !== null && !count(value)) return null;
+      credits[k] = value;
+    }
+    if (credits.connections > 30000) return null;
+  }
+  return { weeklyTarget: raw.weeklyTarget, ...(credits ? { credits } : {}), page: { name: p.name.trim(), allowance: p.allowance,
+    balance: p.balance, balanceAt: p.balanceAt, entries: entries.sort((a, b) => b.date.localeCompare(a.date)) } };
+}
+
+export function emptyEvaluation() {
+  return { weeklyTarget: 100, page: { name: '', allowance: null, balance: null, balanceAt: null, entries: [] } };
+}
+
+async function evaluation(request, env) {
+  const s = await session(request, env);
+  if (!s) return json({ error: 'signed_out' }, 401);
+  if (!['GET', 'POST'].includes(request.method)) return json({ error: 'method_not_allowed' }, 405);
+  const kv = env.GAUGE_KV;
+  if (!kv) return request.method === 'GET' ? noStorage({ evaluation: null }) : json({ storage: false, error: 'storage_not_configured' }, 503);
+  const key = 'evaluation:' + s.sub;
+  if (request.method === 'GET') return json({ evaluation: (await getJson(kv, key)) || emptyEvaluation() });
+  const raw = await request.text();
+  if (raw.length > 40000) return json({ error: 'too_large' }, 413);
+  let body;
+  try { body = JSON.parse(raw); } catch { return json({ error: 'bad_request' }, 400); }
+  const value = cleanEvaluation(body);
+  if (!value) return json({ error: 'invalid_evaluation' }, 400);
+  const snapshots = (await getJson(kv, `evalhist:${s.sub}`)) || [];
+  const day = evaluationDate();
+  const retained = snapshots.filter((entry) => entry.at?.slice(0, 10) !== day);
+  retained.push({ at: new Date().toISOString(), evaluation: value });
+  await putJson(kv, `evalhist:${s.sub}`, retained.slice(-400));
+  await putJson(kv, key, value);
+  return json({ evaluation: value });
+}
+
 async function history(request, env) {
   const s = await session(request, env);
   if (!s) return json({ error: 'signed_out' }, 401);
@@ -452,7 +525,7 @@ async function settings(request, env) {
   if (request.method === 'GET') {
     if (!kv) return noStorage({ showName: false });
     const m = await getJson(kv, `member:${s.sub}`);
-    return json({ storage: true, showName: m?.showName === true, shareWithGershon: m?.shareWithGershon === true,
+    return json({ storage: true, monthlyEmailReady: env.MONTHLY_REPORTS_ENABLED === 'true' && !!env.RESEND_API_KEY, monthlyReports: m?.monthlyReports === true, showName: m?.showName === true, shareWithGershon: m?.shareWithGershon === true,
       canSendFigures: isAdmin(s, env), sendFigures: isAdmin(s, env) && m?.sendFigures === true });
   }
   if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
@@ -461,11 +534,13 @@ async function settings(request, env) {
   const hasShow = typeof body?.showName === 'boolean';
   const hasShare = typeof body?.shareWithGershon === 'boolean';
   const hasFig = typeof body?.sendFigures === 'boolean';
-  if (!hasShow && !hasShare && !hasFig) return json({ error: 'bad_request' }, 400);
+  const hasMonthly = typeof body?.monthlyReports === 'boolean';
+  if (!hasShow && !hasShare && !hasFig && !hasMonthly) return json({ error: 'bad_request' }, 400);
   if (hasFig && !isAdmin(s, env)) return json({ error: 'forbidden' }, 403);
   if (!kv) return json({ storage: false, error: 'storage_not_configured' }, 503);
   const [m] = await ensureMember(kv, s);
   if (hasShow) m.showName = body.showName;
+  if (hasMonthly) { m.monthlyReports = body.monthlyReports; m.monthlyReportsAt = body.monthlyReports ? new Date().toISOString() : null; }
   if (hasShare) {
     // Explicit consent for Gershon Consulting staff to see this member's name, email and scores
     // (Chrome Web Store Limited Use). Off by default; can be withdrawn at any time.
@@ -478,7 +553,7 @@ async function settings(request, env) {
     if (!body.sendFigures) await dropFigures(kv, s);
   }
   await putJson(kv, `member:${s.sub}`, m);
-  return json({ storage: true, showName: m.showName === true, shareWithGershon: m.shareWithGershon === true,
+  return json({ storage: true, monthlyReports: m.monthlyReports === true, showName: m.showName === true, shareWithGershon: m.shareWithGershon === true,
     canSendFigures: isAdmin(s, env), sendFigures: isAdmin(s, env) && m.sendFigures === true });
 }
 
@@ -564,10 +639,10 @@ export async function deleteMe(request, env) {
       await kv.put('stats:global', JSON.stringify(stats));
     }
   }
-  const keys = [`member:${id}`, `latest:${id}`, `hist:${id}`, `invites:${id}`, `figures:${id}`, `fighist:${id}`];
+  const keys = [`evaluation:${id}`, `evalhist:${id}`, `member:${id}`, `latest:${id}`, `hist:${id}`, `invites:${id}`, `figures:${id}`, `fighist:${id}`];
   if (s.email) keys.push(feedKey(s.email));
   if (m?.code) keys.push(`ref:${m.code}`);
-  for (const prefix of [`grade:${id}:`, `rate:${id}:`]) {
+  for (const prefix of [`grade:${id}:`, `rate:${id}:`, `monthly:${id}:`, `monthhist:${id}:`]) {
     let cursor;
     for (let page = 0; page < 20; page++) {
       const r = await kv.list({ prefix, cursor });
@@ -783,8 +858,346 @@ async function adminPage(request, env) {
   return out;
 }
 
+// Monthly report rendering stays in this self-contained Pages worker.
+export function previousMonth(now = new Date()) {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+}
+export function monthlyPeriod(month) {
+  if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(month || '')) return null;
+  const [year, m] = month.split('-').map(Number);
+  const start = Date.UTC(year, m - 1, 1), end = Date.UTC(year, m, 1);
+  return { month, start, end, days: (end - start) / 86400000,
+    label: new Date(start).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }) };
+}
+const MONTHLY_GROUPS = { salesnav: ['inmail', 'savedAccounts', 'savedLeads', 'lists'], linkedin: ['invites', 'groups', 'find', 'engage'] };
+const monthlyValue = (v) => Number.isFinite(v) && v >= 0 && v <= 100;
+export function monthlyScores(item) {
+  const keys = { ...MONTHLY_GROUPS, global: Object.values(MONTHLY_GROUPS).flat() };
+  return Object.fromEntries(Object.entries(keys).map(([key, ids]) => {
+    const values = ids.map((id) => item?.levers?.[id]).filter(monthlyValue);
+    return [key, { value: values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null, coverage: values.length, total: ids.length }];
+  }));
+}
+const monthlyRatio = (used, limit) => Number.isFinite(used) && Number.isFinite(limit) && limit > 0 ? Math.round(used / limit * 1000) / 10 : null;
+const monthlyColor = (v) => v == null ? '#777777' : v >= 70 ? '#16804a' : v < 40 ? '#d32f2f' : '#dd7900';
+const monthlyFmt = (v) => v == null ? 'Not measured' : Number(v).toLocaleString('en-US');
+const monthlyPct = (v) => v == null ? '—' : v + '%';
+
+export function buildMonthlyReport(month, member, history = [], evaluation = null, snapshots = []) {
+  const period = monthlyPeriod(month);
+  if (!period) return null;
+  const chronological = history.filter((it) => Number.isFinite(Date.parse(it.at))).slice().sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const readings = chronological.filter((it) => Date.parse(it.at) >= period.start && Date.parse(it.at) < period.end);
+  const latest = readings.at(-1) || null;
+  const before = chronological.filter((it) => Date.parse(it.at) < period.start).at(-1) || null;
+  const scores = monthlyScores(latest), previous = monthlyScores(before);
+  const versions = [...snapshots.map((s) => s.evaluation), evaluation].filter(Boolean);
+  const matchingCredits = versions.map((v) => v.credits).filter((c) => c?.asOf?.slice(0, 7) === month).sort((a, b) => a.asOf.localeCompare(b.asOf));
+  const credits = matchingCredits.at(-1) || {};
+  const pages = versions.map((v) => v.page).filter((p) => p?.balanceAt?.slice(0, 7) === month).sort((a, b) => a.balanceAt.localeCompare(b.balanceAt));
+  const page = pages.at(-1) || {};
+  const ledger = evaluation?.page?.entries ?? versions.at(-1)?.page?.entries ?? [];
+  const pageEntries = ledger.filter((e) => e.date?.slice(0, 7) === month);
+  const pageSends = pageEntries.length ? pageEntries.reduce((sum, e) => sum + e.sent, 0) : null;
+  const availableReading = readings.filter((it) => Number.isInteger(it.inmailAvailable)).at(-1);
+  const available = credits.inmailAvailable ?? availableReading?.inmailAvailable ?? null;
+  const rows = [
+    { name: 'InMail · monthly spend', used: credits.inmailSpent ?? null, allowance: 50, available,
+      percent: monthlyRatio(credits.inmailSpent, 50), note: '50 new/month; rollover and returns affect the balance.' },
+    { name: 'Invitations · last weekly cycle', used: credits.invitesSent ?? null, allowance: credits.inviteAllowance ?? null, available: credits.invitesAvailable ?? null,
+      percent: monthlyRatio(credits.invitesSent, credits.inviteAllowance), note: `Weekly snapshot${credits.asOf ? ' at ' + credits.asOf : ' not recorded'}. Monthly total sends are not measured.` },
+    { name: 'Accepted connections · network', used: credits.connections ?? null, allowance: 30000, available: credits.connections == null ? null : 30000 - credits.connections,
+      percent: monthlyRatio(credits.connections, 30000), note: 'Lifetime capacity occupied, not monthly invitations.' },
+    { name: 'Company Page · monthly invites', used: pageSends, allowance: page.allowance ?? null, available: page.balance ?? null,
+      percent: monthlyRatio(pageSends, page.allowance), lowerBound: pageEntries.length < period.days,
+      note: `${pageEntries.length}/${period.days} days logged. Sends / initial allowance; balance observed${page.balanceAt ? ' ' + page.balanceAt : ': not recorded'}.` },
+  ];
+  const moves = [];
+  if (!latest) moves.push('Run a sync: no saved readings were recorded in this month.');
+  if (credits.inmailSpent != null && credits.inmailSpent < 35) moves.push(`Review InMail outreach: ${credits.inmailSpent} credits spent against the 50-credit monthly allocation. Prioritize relevant prospects.`);
+  const names = { savedAccounts: 'Saved accounts', savedLeads: 'Saved leads', lists: 'Active lists', find: 'Prospect discovery', engage: 'Engagement', invites: 'Invitation activity', groups: 'Groups' };
+  const deltas = Object.keys(names).filter((id) => monthlyValue(latest?.levers?.[id]) && monthlyValue(before?.levers?.[id]))
+    .map((id) => ({ id, change: latest.levers[id] - before.levers[id] })).filter((r) => r.change < 0).sort((a, b) => a.change - b.change);
+  for (const row of deltas) moves.push(`${names[row.id]} declined ${Math.abs(row.change)} points. Review the underlying activity and prospect relevance.`);
+  if (pageEntries.length < period.days) moves.push(`Complete the Page invitation ledger: ${period.days - pageEntries.length} day(s) are unrecorded, so total sends are incomplete.`);
+  if (!readings.length || period.end - Date.parse(latest?.at) > 7 * 86400000) moves.push('Sync weekly and near month-end so the next report has a recent closing reading.');
+  if (moves.length < 3) moves.push('Review invitation acceptance, message replies and meetings alongside usage. These outcomes are not measured by the current extension.');
+  return { ...period, name: String(member?.name || 'Gauge member').slice(0, 90), account: member?.email || '', readings: readings.length, latestAt: latest?.at || null, baselineAt: before?.at || null,
+    scores, previous, pageProgress: rows[3].percent, pageDays: pageEntries.length, rows, moves: moves.slice(0, 3),
+    trend: readings.map((it) => ({ at: it.at, value: monthlyScores(it).global.value })) };
+}
+
+export function monthlyReportHTML(model, web = false) {
+  const { label, month } = model;
+  const td = 'padding:8px 9px;border-bottom:1px solid #e3e3e3;text-align:left;vertical-align:top;';
+  const diff = (v, before) => v == null || before == null ? 'No prior-month comparison' : `${v - before > 0 ? '+' : ''}${v - before} pts vs prior month-end`;
+  const tiles = [['global', 'Global activity'], ['salesnav', 'Sales Navigator'], ['linkedin', 'LinkedIn profile']].map(([key, name]) => {
+    const v = model.scores[key].value;
+    return `<td style="padding:12px 10px;border-top:4px solid ${monthlyColor(v)};background:#f7f7f7;width:25%;vertical-align:top"><div style="font-size:13px;font-weight:bold">${name}</div><div style="font-size:30px;font-weight:bold;color:${monthlyColor(v)}">${monthlyPct(v)}</div><div style="font-size:12px">${diff(v, model.previous[key].value)}</div><div style="font-size:12px;color:#666;margin-top:4px">${model.scores[key].coverage}/${model.scores[key].total} signals</div></td>`;
+  }).join('');
+  const pageTile = `<td style="padding:12px 10px;border-top:4px solid #dd7900;background:#f7f7f7;width:25%;vertical-align:top"><div style="font-size:13px;font-weight:bold">Company Page</div><div style="font-size:30px;font-weight:bold;color:#a95600">${model.pageProgress == null ? '—' : (model.pageDays < model.days ? '≥' : '') + model.pageProgress + '%'}</div><div style="font-size:12px">Monthly invitation progress</div><div style="font-size:12px;color:#666;margin-top:4px">${model.pageDays}/${model.days} days logged</div></td>`;
+  const creditRows = model.rows.map((row) => `<tr><th scope="row" style="${td}font-size:13px;font-weight:600;width:32%">${esc(row.name)}<div style="font-size:11px;font-weight:normal;color:#666;margin-top:4px">${esc(row.note)}</div></th><td style="${td}font-size:14px">${monthlyFmt(row.used)}</td><td style="${td}font-size:14px">${monthlyFmt(row.allowance)}</td><td style="${td}font-size:14px">${monthlyFmt(row.available)}</td><td style="${td}font-size:16px;font-weight:bold">${row.percent == null ? '—' : (row.lowerBound ? '≥' : '') + row.percent + '%'}</td></tr>`).join('');
+  const trend = model.trend.filter((pt) => pt.value != null);
+  const trendText = trend.length > 1 ? `Global activity: ${monthlyPct(trend[0].value)} at the first sync → ${monthlyPct(trend.at(-1).value)} at the last sync (${trend.length} readings).` : 'At least two readings are needed to show a within-month trend.';
+  const report = `<main class="report-sheet" style="font-family:Arial,sans-serif;color:#242424;max-width:760px;margin:0 auto;background:#fff;padding:24px"><header style="border-bottom:2px solid #ddd;padding-bottom:12px;margin-bottom:16px"><div style="font-size:13px;font-weight:bold;color:#555">GAUGE BY GERSHON.AI · MONTHLY USAGE REPORT</div><h1 style="font-size:27px;margin:7px 0">${esc(label)}</h1><div style="font-size:16px">${esc(model.name)}</div><div style="font-size:12px;color:#666;margin-top:5px">${model.readings} saved sync(s) · closing reading ${model.latestAt ? esc(model.latestAt.slice(0, 10)) : 'not available'} · calendar month (UTC)</div></header>
+<table role="presentation" style="width:100%;border-spacing:5px;border-collapse:separate"><tr>${tiles}${pageTile}</tr></table>
+<p style="font-size:13px;margin:12px 0;color:#555">${esc(trendText)} Global averages the available Sales Navigator/profile signals; Page progress is separate. Red: low; orange: review; green: at reference.</p>
+<h2 style="font-size:17px;margin:18px 0 7px">Allowances, usage and available balance</h2><table style="border-collapse:collapse;width:100%"><thead><tr style="font-size:12px;color:#555"><th style="${td}">Measure</th><th style="${td}">Used</th><th style="${td}">Allowance</th><th style="${td}">Available</th><th style="${td}">% used</th></tr></thead><tbody>${creditRows}</tbody></table>
+<h2 style="font-size:17px;margin:18px 0 7px">Three priorities for the coming month</h2><ol style="padding-left:21px;margin:0;font-size:14px;line-height:1.45">${model.moves.map((move) => `<li style="margin:5px 0">${esc(move)}</li>`).join('')}</ol>
+<footer style="border-top:1px solid #ddd;margin-top:16px;padding-top:10px;font-size:11px;line-height:1.4;color:#666">Activity percentages are not sales ROI. Missing measurements stay unknown. InMail credit returns and rollover mean balance is not 50 minus spend. Page sends are gross recorded invitations, not net credits consumed. Personal invitation counts do not establish acceptance or monthly sends.<br><a href="${SITE}/monthly-report?month=${month}" style="color:#444">Open printable report</a> · <a href="${SITE}/app#settings" style="color:#444">Email preferences</a> · <a href="${SITE}/privacy" style="color:#444">Privacy</a></footer></main>`;
+  if (!web) return `<html lang="en"><head><meta charset="utf-8"><title>${esc(label)} · Gauge monthly report</title></head><body style="margin:0;background:#fff">${report}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(label)} · Gauge monthly report</title><link rel="icon" href="/favicon.ico"><style>*{box-sizing:border-box}body{margin:0;background:#eee}.report-sheet{box-shadow:0 3px 20px #0001}.controls{max-width:760px;margin:16px auto;display:flex;align-items:center;justify-content:space-between;gap:12px;font:14px Arial;padding:0 12px}.controls form{display:flex;gap:8px;align-items:center}.controls button,.controls input{font:inherit;padding:9px;border:1px solid #bbb;background:#fff;border-radius:6px;cursor:pointer}@page{size:A4;margin:10mm}@media print{body{background:#fff}.controls{display:none}.report-sheet{padding:0!important;max-width:none!important;box-shadow:none}a{color:inherit;text-decoration:none}table,li{break-inside:avoid}}</style><script src="/monthly-report.js" defer></script></head><body><nav class="controls" aria-label="Report controls"><a href="/app">Dashboard</a><form><label>Month <input type="month" name="month" value="${month}" required></label><button type="submit">View</button></form><button id="print-report" type="button">Print / save PDF</button></nav>${report}</body></html>`;
+}
+
+async function memberMonthlyModel(kv, id, month, member) {
+  const prior = previousMonth(new Date(month + '-01T00:00:00Z'));
+  const [history, evaluation, snapshots, archive, priorArchive] = await Promise.all([getJson(kv, `hist:${id}`), getJson(kv, `evaluation:${id}`), getJson(kv, `evalhist:${id}`), getJson(kv, `monthhist:${id}:${month}`), getJson(kv, `monthhist:${id}:${prior}`)]);
+  const merged = [...(history || []), ...(archive?.items || []), archive?.first, priorArchive?.items?.at(-1)].filter(Boolean);
+  const unique = [...new Map(merged.map((item) => [item.at, item])).values()];
+  const model = buildMonthlyReport(month, member, unique, evaluation, snapshots || []);
+  if (archive?.count) model.readings = archive.count;
+  return model;
+}
+
+export function buildMonthlyAdminReport(month, members, reports, prior = null) {
+  const period = monthlyPeriod(month);
+  const keys = ['global', 'salesnav', 'linkedin'];
+  const scores = Object.fromEntries(keys.map((key) => {
+    const values = reports.map((r) => r.scores[key].value).filter((v) => v != null);
+    const pairs = reports.filter((r) => r.scores[key].value != null && r.previous[key].value != null);
+    const sum = values.reduce((a, b) => a + b, 0) + (prior?.scores[key].sum || 0);
+    const measured = values.length + (prior?.scores[key].measured || 0);
+    return [key, { sum, value: measured ? Math.round(sum / measured) : null,
+      measured, up: pairs.filter((r) => r.scores[key].value > r.previous[key].value).length + (prior?.scores[key].up || 0),
+      down: pairs.filter((r) => r.scores[key].value < r.previous[key].value).length + (prior?.scores[key].down || 0) }];
+  }));
+  const active = reports.filter((r) => r.readings > 0).length + (prior?.active || 0);
+  const low = reports.filter((r) => r.scores.global.value != null && r.scores.global.value < 40).length + (prior?.low || 0);
+  const readiness = [
+    ['Monthly InMail spend recorded', reports.filter((r) => r.rows[0].used != null).length],
+    ['Invitation cycle allowance recorded', reports.filter((r) => r.rows[1].allowance != null).length],
+    ['Accepted connection count recorded', reports.filter((r) => r.rows[2].used != null).length],
+    ['Company Page invitation ledger present', reports.filter((r) => r.rows[3].used != null).length],
+  ].map(([label, count], i) => [label, count + (prior?.readiness[i][1] || 0)]);
+  const total = members.length + (prior?.total || 0);
+  return { ...period, kind: 'admin', name: 'Gershon Consulting', scores, active, low, total,
+    newUsers: members.filter((m) => Date.parse(m.createdAt) >= period.start && Date.parse(m.createdAt) < period.end).length + (prior?.newUsers || 0),
+    optedIn: members.filter((m) => m.monthlyReports === true).length + (prior?.optedIn || 0), readiness,
+    moves: [`${total - active} account(s) have no saved sync in this month. Encourage a month-end reading before interpreting adoption.`,
+      `${low} measured account(s) are below 40% global activity. Review feature use and prospect relevance.`,
+      'Improve credit data coverage before drawing conclusions about wasted capacity. Acceptance, replies and pipeline remain unmeasured.'] };
+}
+
+// Small self-contained vector PDF writer. Standard PDF fonts keep the production worker
+// dependency-free and direct-upload compatible. English labels are ASCII; for names outside
+// the font's supported alphabet, the verified account email identifies the personal report.
+export function monthlyReportPDF(model) {
+  const W = 595.28, H = 841.89, margin = 38, width = W - margin * 2;
+  const ops = [];
+  const ascii = (s) => String(s ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[–—]/g, '-').replace(/→/g, 'to').replace(/≥/g, '>=').replace(/[’‘]/g, "'").replace(/[“”]/g, '"').replace(/·/g, '-');
+  const literal = (s) => ascii(s).replace(/[^\x20-\x7e]/g, '').replace(/[\\()]/g, '\\$&');
+  const color = (hex) => [1, 3, 5].map((i) => (parseInt(hex.slice(i, i + 2), 16) / 255).toFixed(3)).join(' ');
+  const measure = (s, size) => [...ascii(s)].reduce((sum, c) => sum + (/[ilI.,:;'!|]/.test(c) ? .25 : /[MW@%]/.test(c) ? .88 : c === ' ' ? .28 : /[A-Z0-9]/.test(c) ? .6 : .52), 0) * size;
+  const wrap = (s, size, max) => {
+    const out = []; let line = '';
+    for (const word of ascii(s).split(/\s+/)) {
+      if (line && measure(line + ' ' + word, size) > max) { out.push(line); line = ''; }
+      if (measure(word, size) > max) {
+        for (const letter of word) { if (measure(line + letter, size) > max) { out.push(line); line = ''; } line += letter; }
+      } else line += (line ? ' ' : '') + word;
+    }
+    if (line) out.push(line); return out;
+  };
+  const txt = (s, x, y, size = 10, bold = false, hex = '#242424') => ops.push(`BT /${bold ? 'B' : 'R'} ${size} Tf ${color(hex)} rg 1 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)} Tm (${literal(s)}) Tj ET`);
+  const rect = (x, y, w, h, hex) => ops.push(`${color(hex)} rg ${x.toFixed(2)} ${y.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f`);
+  const rule = (y) => rect(margin, y, width, .7, '#dddddd');
+  const paragraph = (s, x, y, size = 10, max = width, leading = 13, bold = false, hex = '#555555') => {
+    for (const line of wrap(s, size, max)) { txt(line, x, y, size, bold, hex); y -= leading; }
+    return y;
+  };
+  let y = H - margin;
+  txt('GAUGE BY GERSHON.AI - MONTHLY USAGE REPORT', margin, y, 10, true, '#555555'); y -= 30;
+  txt(model.label, margin, y, 25, true); y -= 22;
+  const identity = /[^\x20-\x7e]/.test(ascii(model.name)) ? model.account || 'Your signed-in Gauge account' : model.name;
+  y = paragraph(identity, margin, y, 12, width, 15, true); y -= 4;
+  txt(model.kind === 'admin' ? 'ADMIN SUMMARY - anonymous aggregate data' : `${model.readings} saved sync(s) - closing reading ${model.latestAt?.slice(0, 10) || 'not available'} - calendar month (UTC)`, margin, y, 8.5, false, '#666666');
+  y -= 12; rule(y); y -= 20;
+  const gap = 7, tileW = (width - gap * 3) / 4, tileH = 77;
+  const tiles = model.kind === 'admin'
+    ? [['Active accounts', String(model.active), `${model.total} registered`, null], ['Global average', monthlyPct(model.scores.global.value), `${model.scores.global.measured} measured`, model.scores.global.value], ['Sales Navigator', monthlyPct(model.scores.salesnav.value), `${model.scores.salesnav.measured} measured`, model.scores.salesnav.value], ['LinkedIn profile', monthlyPct(model.scores.linkedin.value), `${model.scores.linkedin.measured} measured`, model.scores.linkedin.value]]
+    : [['Global activity', monthlyPct(model.scores.global.value), `${model.scores.global.coverage}/${model.scores.global.total} signals`, model.scores.global.value], ['Sales Navigator', monthlyPct(model.scores.salesnav.value), `${model.scores.salesnav.coverage}/${model.scores.salesnav.total} signals`, model.scores.salesnav.value], ['LinkedIn profile', monthlyPct(model.scores.linkedin.value), `${model.scores.linkedin.coverage}/${model.scores.linkedin.total} signals`, model.scores.linkedin.value], ['Company Page', model.pageProgress == null ? 'Not read' : (model.pageDays < model.days ? '>=' : '') + model.pageProgress + '%', `${model.pageDays}/${model.days} days logged`, null]];
+  tiles.forEach(([title, value, note, score], i) => {
+    const x = margin + i * (tileW + gap), tone = i === 3 && model.kind !== 'admin' ? '#dd7900' : monthlyColor(score);
+    rect(x, y - tileH, tileW, tileH, '#f5f5f5'); rect(x, y - 3, tileW, 3, tone);
+    txt(title, x + 9, y - 18, 9, true); txt(value, x + 9, y - 45, value.length > 7 ? 19 : 24, true, tone); txt(note, x + 9, y - 63, 8.5, false, '#666666');
+  });
+  y -= tileH + 19;
+  if (model.kind === 'admin') {
+    y = paragraph(`${model.newUsers} new account(s) this month. ${model.optedIn} account(s) currently opted into personal monthly emails. Only accounts with a reading in the month enter the averages.`, margin, y, 10); y -= 12;
+    txt('Platform activity and movement', margin, y, 13, true); y -= 18;
+    const xs = [margin + 7, margin + 222, margin + 290, margin + 370, margin + 450];
+    ['Platform', 'Average', 'Measured', 'Increasing', 'Decreasing'].forEach((s, i) => txt(s, xs[i], y, 8.5, true)); y -= 10; rule(y);
+    for (const [key, title] of [['global', 'Global activity'], ['salesnav', 'Sales Navigator'], ['linkedin', 'LinkedIn profile']]) {
+      const s = model.scores[key]; y -= 25;
+      [title, monthlyPct(s.value), s.measured, s.up, s.down].forEach((v, i) => txt(v, xs[i], y, 10, i === 1, i === 1 ? monthlyColor(s.value) : '#242424')); y -= 12; rule(y);
+    }
+    y -= 28; txt('Data readiness', margin, y, 13, true); y -= 19;
+    for (const [label, count] of model.readiness) { txt(label, margin + 7, y, 10); txt(`${count} / ${model.total} accounts`, margin + 370, y, 10, true); y -= 20; }
+  } else {
+    const trend = model.trend.filter((pt) => pt.value != null);
+    y = paragraph(trend.length > 1 ? `Global activity: ${monthlyPct(trend[0].value)} at first sync to ${monthlyPct(trend.at(-1).value)} at last sync. Changes below compare the last reading with the previous month's closing reading.` : 'More saved readings are needed to assess changes within the month.', margin, y, 9.5); y -= 10;
+    const changes = ['global', 'salesnav', 'linkedin'].map((key) => { const a = model.scores[key].value, b = model.previous[key].value; return `${key === 'global' ? 'Global' : key === 'salesnav' ? 'Sales Navigator' : 'LinkedIn'}: ${a == null || b == null ? 'no comparison' : (a - b > 0 ? '+' : '') + (a - b) + ' pts'}`; }).join('   |   ');
+    txt(changes, margin, y, 9, true); y -= 25;
+    txt('Allowances, usage and available balance', margin, y, 13, true); y -= 20;
+    const xs = [margin + 6, margin + 235, margin + 297, margin + 372, margin + 448];
+    ['Measure / basis', 'Used', 'Allowance', 'Available', '% used'].forEach((s, i) => txt(s, xs[i], y, 8.5, true)); y -= 11; rule(y);
+    for (const row of model.rows) {
+      y -= 17; paragraph(row.name, xs[0], y, 9.5, 217, 12, true);
+      [monthlyFmt(row.used), monthlyFmt(row.allowance), monthlyFmt(row.available), row.percent == null ? 'Not read' : (row.lowerBound ? '>=' : '') + row.percent + '%'].forEach((s, i) => {
+        paragraph(s === 'Not measured' ? 'Not read' : s, xs[i + 1], y, 9.5, i === 3 ? 65 : 59, 11, i === 3);
+      });
+      const noteBottom = paragraph(row.note, xs[0], y - 15, 8, 215, 10, false, '#666666'); y = Math.min(y - 37, noteBottom - 3); rule(y);
+    }
+  }
+  y -= 25; txt('Three priorities for the coming month', margin, y, 13, true); y -= 19;
+  model.moves.slice(0, 3).forEach((move, i) => { y = paragraph(`${i + 1}. ${move}`, margin, y, 10, width, 13); y -= 7; });
+  y -= 3; rule(y); y -= 14;
+  y = paragraph(model.kind === 'admin'
+    ? 'Anonymous totals only. Movement counts compare matched users with readings in both periods. No names, email addresses or private individual credit balances are included.'
+    : 'Activity is not sales ROI. Missing values remain unknown. InMail rollover and returns mean available balance is not 50 minus spend. Page sends are gross logged invitations; weekly invitation snapshots are not monthly send totals.', margin, y, 8, width, 10);
+  txt(`${SITE}/${model.kind === 'admin' ? 'monthly-admin-report' : 'monthly-report'}?month=${model.month}`, margin, y - 5, 8, false, '#666666');
+  if (y < 35) throw new Error('monthly_report_exceeds_one_page');
+  const stream = ops.join('\n');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /R 5 0 R /B 6 0 R >> >> /Contents 4 0 R >>`,
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
+  ];
+  let pdf = '%PDF-1.4\n'; const offsets = [0];
+  objects.forEach((object, i) => { offsets.push(pdf.length); pdf += `${i + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('');
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(pdf);
+}
+
+export function monthlyAdminHTML(model) {
+  const td = 'padding:9px;border-bottom:1px solid #ddd;text-align:left;';
+  const rows = [['global', 'Global activity'], ['salesnav', 'Sales Navigator'], ['linkedin', 'LinkedIn profile']].map(([key, title]) => {
+    const s = model.scores[key];
+    return `<tr><th scope="row" style="${td}">${title}</th><td style="${td}color:${monthlyColor(s.value)};font-weight:bold">${monthlyPct(s.value)}</td><td style="${td}">${s.measured}</td><td style="${td}">${s.up}</td><td style="${td}">${s.down}</td></tr>`;
+  }).join('');
+  return `<html lang="en"><head><meta charset="utf-8"><title>Gauge admin summary ${esc(model.label)}</title></head><body style="font:16px Arial,sans-serif;color:#242424"><main style="max-width:720px;margin:0 auto;padding:24px"><div style="font-size:13px;font-weight:bold;color:#555">GAUGE BY GERSHON.AI · ADMIN SUMMARY</div><h1 style="font-size:28px">${esc(model.label)}</h1><p>${model.active} active / ${model.total} registered accounts · ${model.newUsers} new · ${model.optedIn} opted into personal reports.</p><h2 style="font-size:20px">Platform activity and movement</h2><table style="border-collapse:collapse;width:100%;font-size:14px"><thead><tr><th style="${td}">Platform</th><th style="${td}">Average</th><th style="${td}">Measured</th><th style="${td}">Increasing</th><th style="${td}">Decreasing</th></tr></thead><tbody>${rows}</tbody></table><h2 style="font-size:20px">Data readiness</h2><table style="border-collapse:collapse;width:100%;font-size:14px">${model.readiness.map(([label, count]) => `<tr><th scope="row" style="${td}">${esc(label)}</th><td style="${td}">${count} / ${model.total} accounts</td></tr>`).join('')}</table><h2 style="font-size:20px">Three priorities</h2><ol style="font-size:14px;line-height:1.5">${model.moves.map((move) => `<li>${esc(move)}</li>`).join('')}</ol><p style="font-size:12px;color:#666">Anonymous aggregate data only. Averages use measured accounts; movement counts compare matched users with readings in both periods. No individual names, emails or private credit balances appear.</p><a href="${SITE}/monthly-admin-report?month=${model.month}">Open admin PDF</a> · <a href="${SITE}/privacy">Privacy</a></main></body></html>`;
+}
+
+async function deliverMonthlyJob(kv, key, job, env, now, idempotencyKey) {
+  if (job.status === 'sent') return { ok: true, skipped: true };
+  if (job.firstAttempt && now.getTime() - Date.parse(job.firstAttempt) >= 23 * 3600000) return { error: 'monthly_delivery_needs_review', status: 409 };
+  job.firstAttempt ||= now.toISOString(); job.status = 'sending';
+  await putJson(kv, key, job);
+  let result;
+  try {
+    result = await fetch('https://api.resend.com/emails', {
+      method: 'POST', signal: AbortSignal.timeout(10000),
+      headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ from: job.from, to: [job.to], subject: job.subject, html: job.html, text: job.text,
+        attachments: [{ filename: job.filename, content: job.pdf }] }),
+    });
+  } catch { return { error: 'monthly_send_uncertain', status: 502 }; }
+  if (!result.ok) return { error: 'monthly_send_failed', providerStatus: result.status, status: 502 };
+  const receipt = await result.json().catch(() => ({}));
+  job.status = 'sent'; job.sentAt = now.toISOString(); job.messageId = typeof receipt.id === 'string' ? receipt.id : null;
+  await putJson(kv, key, job);
+  return { ok: true };
+}
+const monthlyPdfBase64 = (model) => btoa(new TextDecoder().decode(monthlyReportPDF(model)));
+async function monthlyPage(request, env) {
+  if (request.method !== 'GET') return new Response('Method not allowed.', { status: 405 });
+  const requested = new URL(request.url).searchParams.get('month');
+  const admin = new URL(request.url).pathname.startsWith('/monthly-admin-report');
+  const s = await session(request, env);
+  if (!s) return redirect('/api/auth/linkedin/start?next=' + (admin ? '/monthly-admin-report' : '/monthly-report'), monthlyPeriod(requested) && requested <= previousMonth() ? [setCookie('gauge_report_month', requested, 600)] : []);
+  if (admin && !isAdmin(s, env)) return new Response('Admin only.', { status: 403 });
+  if (!env.GAUGE_KV) return new Response('Report storage is not configured.', { status: 503 });
+  const month = requested || cookies(request).gauge_report_month || previousMonth();
+  if (!monthlyPeriod(month) || month > previousMonth()) return new Response('Choose a completed calendar month.', { status: 400 });
+  let model;
+  if (admin) {
+    const finished = await getJson(env.GAUGE_KV, `monthly-admin:${month}`);
+    if (finished?.model) model = finished.model;
+    else {
+      const members = await allMembers(env.GAUGE_KV);
+      const reports = await Promise.all(members.map((m) => memberMonthlyModel(env.GAUGE_KV, m.id, month, m)));
+      model = buildMonthlyAdminReport(month, members, reports);
+    }
+  } else model = await memberMonthlyModel(env.GAUGE_KV, s.sub, month, s);
+  if (admin || new URL(request.url).pathname.endsWith('.pdf')) return new Response(monthlyReportPDF(model), { headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="Gauge-${admin ? 'admin-' : ''}${month}.pdf"`, 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' } });
+  return new Response(monthlyReportHTML(model, true), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex', 'Set-Cookie': setCookie('gauge_report_month', '', 0) } });
+}
+
+// Scheduler endpoint: fixed previous-month template, only opted-in members' own verified
+// sign-in addresses, bounded batches, and no caller-controlled recipient or message.
+// Enable MONTHLY_REPORTS_ENABLED only after the scheduled sender is configured.
+export async function monthlyDispatch(request, env, now = new Date()) {
+  if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+  if (env.MONTHLY_REPORTS_ENABLED !== 'true') return json({ sent: false, skipped: 'monthly_reports_disabled' });
+  if (!env.GAUGE_KV) return json({ error: 'storage_not_configured' }, 503);
+  if (!env.RESEND_API_KEY) return json({ error: 'email_not_configured' }, 503);
+  // The first is the normal send date; subsequent days are bounded retry opportunities.
+  if (now.getUTCDate() > 7) return json({ sent: false, skipped: 'outside_monthly_send_window' });
+  const kv = env.GAUGE_KV, month = previousMonth(now), stateKey = `monthly-dispatch:${month}`;
+  const dispatch = (await getJson(kv, stateKey)) || {};
+  if (dispatch.complete) return json({ sent: 0, pending: false, skipped: 'already_completed', month });
+  const page = dispatch.usersComplete ? { keys: [], list_complete: true } : await kv.list({ prefix: 'member:', cursor: dispatch.cursor, limit: 5 });
+  let sent = 0, skipped = 0;
+  const batchMembers = [], batchReports = [];
+  for (const key of page.keys) {
+    const member = await getJson(kv, key.name);
+    if (!member) { skipped++; continue; }
+    const id = key.name.slice('member:'.length), jobKey = `monthly:${id}:${month}`;
+    let job = await getJson(kv, jobKey);
+    const model = job?.model || await memberMonthlyModel(kv, id, month, member);
+    batchMembers.push(member); batchReports.push(model);
+    if (!member.monthlyReports || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(member.email || '')) { skipped++; continue; }
+    if (job?.status === 'sent') { skipped++; continue; }
+    if (!job) {
+      const subject = gaSubject('Gauge', member.name || 'Your account', `Monthly usage report ${model.label}`, [`Global ${monthlyPct(model.scores.global.value)}`]);
+      const text = `${model.label} · Gauge monthly usage report\nGlobal ${monthlyPct(model.scores.global.value)} · Sales Navigator ${monthlyPct(model.scores.salesnav.value)} · LinkedIn profile ${monthlyPct(model.scores.linkedin.value)}\n${model.moves.join('\n')}\nPrivate printable report: ${SITE}/monthly-report?month=${month}\nEmail preferences: ${SITE}/app#settings`;
+      job = { status: 'queued', from: 'Gauge by Gershon.AI <gauge@gershon.ai>', to: member.email, subject, html: monthlyReportHTML(model), text, model,
+        pdf: monthlyPdfBase64(model), filename: `Gauge-usage-${month}.pdf` };
+    }
+    // Keep retries inside the email provider's 24-hour deduplication window. An uncertain
+    // result beyond that window needs review instead of risking a second copy.
+    if (job.to !== member.email) {
+      return json({ error: 'monthly_delivery_needs_review', sent, pending: true, month }, 409);
+    }
+    const delivery = await deliverMonthlyJob(kv, jobKey, job, env, now, `gauge-monthly-${id}-${month}`);
+    if (!delivery.ok) return json({ ...delivery, sent, pending: true, month }, delivery.status);
+    sent++;
+    if (sent < page.keys.length) await new Promise((resolve) => setTimeout(resolve, 600));
+  }
+  const complete = page.list_complete || !page.cursor;
+  const aggregate = batchMembers.length ? buildMonthlyAdminReport(month, batchMembers, batchReports, dispatch.aggregate) : dispatch.aggregate || buildMonthlyAdminReport(month, [], []);
+  const next = { cursor: complete ? null : page.cursor, usersComplete: complete, aggregate, complete: false, updatedAt: now.toISOString() };
+  await putJson(kv, stateKey, next);
+  if (!complete) return json({ month, sent, skipped, pending: true });
+  const adminKey = `monthly-admin:${month}`;
+  let adminJob = await getJson(kv, adminKey);
+  if (!adminJob) adminJob = { status: 'queued', from: REPORT_FROM, to: env.REPORT_TO || REPORT_TO_DEFAULT, model: aggregate,
+    subject: gaSubject('Gauge', 'Gershon Consulting', `Monthly admin summary ${aggregate.label}`, [`${aggregate.active} active accounts`, `Global ${monthlyPct(aggregate.scores.global.value)}`]),
+    html: monthlyAdminHTML(aggregate), text: `${aggregate.label}: ${aggregate.active} active / ${aggregate.total} accounts. Global average ${monthlyPct(aggregate.scores.global.value)}. Anonymous aggregate data only.`,
+    pdf: monthlyPdfBase64(aggregate), filename: `Gauge-admin-${month}.pdf` };
+  if (sent) await new Promise((resolve) => setTimeout(resolve, 600));
+  const adminDelivery = await deliverMonthlyJob(kv, adminKey, adminJob, env, now, `gauge-monthly-admin-${month}`);
+  if (!adminDelivery.ok) return json({ ...adminDelivery, sent, pending: true, month }, adminDelivery.status);
+  await putJson(kv, stateKey, { ...next, complete: true });
+  return json({ month, sent, skipped, adminSent: !adminDelivery.skipped, pending: false });
+}
+
 // Keep equal to extension/manifest.json "version" (a test enforces it).
 export const APP_VERSION = '0.7.0';
+export const DASHBOARD_VERSION = '1.0.0';
 
 export default {
   async fetch(request, env) {
@@ -792,7 +1205,7 @@ export default {
     const p = url.pathname;
     if (p === '/api/health') {
       const c = await cfg(env);
-      return json({ ok: true, app: 'gauge', version: APP_VERSION, linkedinSecretSet: !!c.clientSecret, sessionKeyReady: !!c.sessionSecret });
+      return json({ ok: true, app: 'gauge', version: APP_VERSION, dashboardVersion: DASHBOARD_VERSION, monthlyReportsReady: env.MONTHLY_REPORTS_ENABLED === 'true' && !!env.RESEND_API_KEY, linkedinSecretSet: !!c.clientSecret, sessionKeyReady: !!c.sessionSecret });
     }
     if (p === '/api/auth/linkedin/start') return start(request, env);
     if (p === '/api/auth/linkedin/callback') return callback(request, env);
@@ -802,6 +1215,7 @@ export default {
       return json({ signedIn: true, name: s.name, picture: s.picture, email: s.email });
     }
     if (p === '/api/grade') return saveGrade(request, env);
+    if (p === '/api/evaluation') return evaluation(request, env);
     if (p === '/api/history') return history(request, env);
     if (p === '/api/settings') return settings(request, env);
     if (p === '/api/invite') return invite(request, env);
@@ -815,6 +1229,8 @@ export default {
     if (p === '/api/admin/summary') return adminSummary(request, env);
     if (p === '/api/admin/member') return adminMember(request, env);
     if (p === '/api/admin/daily') return adminDaily(request, env);
+    if (p === '/api/reports/monthly/send') return monthlyDispatch(request, env);
+    if (['/monthly-report', '/monthly-report.pdf', '/monthly-admin-report'].includes(p)) return monthlyPage(request, env);
     if (p.startsWith('/api/')) return json({ error: 'not_found' }, 404);
     if (p === '/admin' || p === '/admin/' || p === '/admin.html') return adminPage(request, env);
     if (p === '/' && request.method === 'GET') return landing(request, env);
