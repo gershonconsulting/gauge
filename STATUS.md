@@ -7,6 +7,7 @@ Updated: 2026-11-24 · Site: https://gauge.gershon.ai · Repo: gershonconsulting
 First Gershon app to go through Chrome Web Store review.
 
 ## State
+- ✅ 2027-01-01 (Olivier: Campaign's dashboard display is the norm for "All our platforms"): raised tiles, numbers that count up, dials next to percentages. Shared file ga-dash.js, copied unchanged from gershonconsulting/campaign docs/dashboard-standard. Display only, no figure changes. ❌ Not online: this Pages project is a manual upload and main (0.4.0) waits for the Chrome Web Store.
 - 2026-12-07: POST /api/matrix-stats (branch claude/matrix-stats) = Gauge column of the Monday "Client by Gershon.ai ; Platforms Status" report. Only members who ticked "Share my result with Gershon Consulting" are reported (privacy policy / Limited Use); everyone else reads "no shared result". Green = graded in 30 days, orange = older test, red = no shared result / 0 tests. test/matrix.test.mjs. ❌ Not live until site/ is uploaded to the Pages project (direct upload, no auto-deploy); then set the gauge column's endpoint in task.client_platform_columns.
 - Version 2026-11-19: main = 0.4.0 (PR #3 merged: extension 0.4.0, APP_VERSION 0.4.0 in site/_worker.js). LIVE gauge.gershon.ai/api/health = 0.3.0. Direct-upload Pages project, not deployed. Deploy = Pages upload of site/ once the Chrome Web Store approves extension 0.4.0 (still in review).
 - ✅ Site: landing, LinkedIn sign-in (`openid profile email` only), `/report`, `/api/grade`, privacy/terms/support
